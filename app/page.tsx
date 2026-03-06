@@ -46,15 +46,6 @@ const TABS = [
   { id: 'outboundEmail' as keyof GeneratedContent, label: 'Outbound Email', icon: '✉️' },
 ];
 
-const LOADING_STEPS = [
-  'Extracting key quotes from your story...',
-  'Drafting case study (BAB framework)...',
-  'Writing LinkedIn posts...',
-  'Building Twitter / X thread...',
-  'Scripting video testimonial...',
-  'Crafting outbound email sequence...',
-];
-
 function InputField({
   label,
   required,
@@ -91,8 +82,7 @@ function InputField({
 export default function Home() {
   const [form, setForm] = useState<FormData>(INITIAL_FORM);
   const [loading, setLoading] = useState(false);
-  const [loadingStep, setLoadingStep] = useState(0);
-  const [results, setResults] = useState<GeneratedContent | null>(null);
+  const [results, setResults] = useState<Partial<GeneratedContent> | null>(null);
   const [activeTab, setActiveTab] = useState<keyof GeneratedContent>('quotes');
   const [copied, setCopied] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -103,14 +93,8 @@ export default function Home() {
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setLoading(true);
-    setLoadingStep(0);
     setError(null);
     setResults(null);
-
-    // Cycle through loading steps for UX
-    const stepInterval = setInterval(() => {
-      setLoadingStep(s => (s < LOADING_STEPS.length - 1 ? s + 1 : s));
-    }, 4000);
 
     try {
       const response = await fetch('/api/generate', {
@@ -124,13 +108,37 @@ export default function Home() {
         throw new Error(err.error || 'Generation failed. Please try again.');
       }
 
-      const data: GeneratedContent = await response.json();
-      setResults(data);
-      setActiveTab('quotes');
+      const reader = response.body!.getReader();
+      const decoder = new TextDecoder();
+      let buffer = '';
+
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+
+        buffer += decoder.decode(value, { stream: true });
+        const lines = buffer.split('\n');
+        buffer = lines.pop() ?? '';
+
+        for (const line of lines) {
+          if (!line.trim()) continue;
+          const chunk = JSON.parse(line) as { type: string; content: string };
+
+          if (chunk.type === 'error') {
+            throw new Error(chunk.content);
+          }
+
+          const key = chunk.type as keyof GeneratedContent;
+          setResults(prev => ({ ...(prev ?? {}), [key]: chunk.content }));
+
+          if (chunk.type === 'quotes') {
+            setActiveTab('quotes');
+          }
+        }
+      }
     } catch (err: unknown) {
       setError(err instanceof Error ? err.message : 'Something went wrong. Please try again.');
     } finally {
-      clearInterval(stepInterval);
       setLoading(false);
     }
   };
@@ -143,7 +151,10 @@ export default function Home() {
 
   const copyAll = () => {
     if (!results) return;
-    const allContent = TABS.map(tab => `${'='.repeat(60)}\n${tab.label.toUpperCase()}\n${'='.repeat(60)}\n\n${results[tab.id]}`).join('\n\n\n');
+    const allContent = TABS
+      .filter(tab => results[tab.id])
+      .map(tab => `${'='.repeat(60)}\n${tab.label.toUpperCase()}\n${'='.repeat(60)}\n\n${results[tab.id]}`)
+      .join('\n\n\n');
     copyToClipboard(allContent, 'all');
   };
 
@@ -153,7 +164,9 @@ export default function Home() {
       `STORYENGINE — ${form.customerCompany} Content Suite`,
       `Generated: ${new Date().toLocaleDateString()}`,
       '',
-      ...TABS.map(tab => `${'='.repeat(60)}\n${tab.label.toUpperCase()}\n${'='.repeat(60)}\n\n${results[tab.id]}`),
+      ...TABS
+        .filter(tab => results[tab.id])
+        .map(tab => `${'='.repeat(60)}\n${tab.label.toUpperCase()}\n${'='.repeat(60)}\n\n${results[tab.id]}`),
     ].join('\n\n\n');
 
     const blob = new Blob([allContent], { type: 'text/plain' });
@@ -169,6 +182,9 @@ export default function Home() {
     setResults(null);
     setForm(INITIAL_FORM);
   };
+
+  const readyCount = results ? Object.keys(results).length : 0;
+  const allDone = readyCount === TABS.length;
 
   return (
     <div className="min-h-screen bg-slate-950 text-white flex flex-col">
@@ -329,7 +345,9 @@ export default function Home() {
                 <h2 className="text-2xl font-bold">
                   {form.customerCompany} — Content Suite
                 </h2>
-                <p className="text-slate-400 text-sm mt-1">6 formats ready to use</p>
+                <p className="text-slate-400 text-sm mt-1">
+                  {allDone ? '6 formats ready to use' : `${readyCount} of 6 formats ready — generating remaining…`}
+                </p>
               </div>
               <div className="flex items-center gap-3 flex-wrap">
                 <button
@@ -355,38 +373,56 @@ export default function Home() {
 
             {/* Tabs */}
             <div className="flex gap-2 overflow-x-auto pb-2 mb-5 no-print">
-              {TABS.map(tab => (
-                <button
-                  key={tab.id}
-                  onClick={() => setActiveTab(tab.id)}
-                  className={`px-4 py-2 rounded-xl text-sm font-medium whitespace-nowrap transition-colors flex items-center gap-1.5 ${
-                    activeTab === tab.id
-                      ? 'bg-amber-500 text-slate-950'
-                      : 'bg-slate-800 text-slate-300 hover:bg-slate-700'
-                  }`}
-                >
-                  <span className="text-xs">{tab.icon}</span>
-                  {tab.label}
-                </button>
-              ))}
+              {TABS.map(tab => {
+                const isReady = !!results[tab.id];
+                const isPending = loading && !isReady;
+                return (
+                  <button
+                    key={tab.id}
+                    onClick={() => setActiveTab(tab.id)}
+                    className={`px-4 py-2 rounded-xl text-sm font-medium whitespace-nowrap transition-colors flex items-center gap-1.5 ${
+                      activeTab === tab.id
+                        ? 'bg-amber-500 text-slate-950'
+                        : isPending
+                        ? 'bg-slate-800/50 text-slate-500'
+                        : 'bg-slate-800 text-slate-300 hover:bg-slate-700'
+                    }`}
+                  >
+                    <span className="text-xs">{tab.icon}</span>
+                    {tab.label}
+                    {isPending && (
+                      <span className="w-3 h-3 border border-current border-t-transparent rounded-full animate-spin opacity-60" />
+                    )}
+                  </button>
+                );
+              })}
             </div>
 
             {/* Active Tab Content */}
             <div className="bg-slate-900 border border-slate-800 rounded-2xl p-8 no-print">
-              <div className="flex items-center justify-between mb-5">
-                <h3 className="font-semibold text-lg">
-                  {TABS.find(t => t.id === activeTab)?.label}
-                </h3>
-                <button
-                  onClick={() => copyToClipboard(results[activeTab], activeTab)}
-                  className="text-sm bg-slate-800 hover:bg-slate-700 border border-slate-700 px-3 py-1.5 rounded-lg transition-colors"
-                >
-                  {copied === activeTab ? '✓ Copied!' : 'Copy'}
-                </button>
-              </div>
-              <div className="text-slate-200 whitespace-pre-wrap leading-relaxed text-sm font-mono">
-                {results[activeTab]}
-              </div>
+              {results[activeTab] ? (
+                <>
+                  <div className="flex items-center justify-between mb-5">
+                    <h3 className="font-semibold text-lg">
+                      {TABS.find(t => t.id === activeTab)?.label}
+                    </h3>
+                    <button
+                      onClick={() => copyToClipboard(results[activeTab]!, activeTab)}
+                      className="text-sm bg-slate-800 hover:bg-slate-700 border border-slate-700 px-3 py-1.5 rounded-lg transition-colors"
+                    >
+                      {copied === activeTab ? '✓ Copied!' : 'Copy'}
+                    </button>
+                  </div>
+                  <div className="text-slate-200 whitespace-pre-wrap leading-relaxed text-sm font-mono">
+                    {results[activeTab]}
+                  </div>
+                </>
+              ) : (
+                <div className="flex flex-col items-center justify-center py-16 text-center">
+                  <div className="w-8 h-8 border-2 border-amber-500 border-t-transparent rounded-full animate-spin mb-4" />
+                  <p className="text-slate-400 text-sm">Generating {TABS.find(t => t.id === activeTab)?.label}…</p>
+                </div>
+              )}
             </div>
           </div>
         )}
@@ -399,13 +435,13 @@ export default function Home() {
         </div>
       </footer>
 
-      {/* Loading Overlay */}
-      {loading && (
+      {/* Loading Overlay — shown only before first section arrives */}
+      {loading && !results && (
         <div className="fixed inset-0 bg-slate-950/90 backdrop-blur-sm flex items-center justify-center z-50 no-print">
           <div className="bg-slate-900 border border-slate-800 rounded-2xl p-10 max-w-sm w-full mx-4 text-center">
             <div className="w-12 h-12 border-2 border-amber-500 border-t-transparent rounded-full animate-spin mx-auto mb-6" />
             <h3 className="font-bold text-lg mb-2">Building your content suite</h3>
-            <p className="text-amber-400 text-sm font-medium mb-1">{LOADING_STEPS[loadingStep]}</p>
+            <p className="text-amber-400 text-sm font-medium mb-1">Extracting key quotes from your story…</p>
             <p className="text-slate-500 text-xs">This takes about 20–30 seconds</p>
           </div>
         </div>

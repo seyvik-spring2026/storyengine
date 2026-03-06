@@ -280,34 +280,53 @@ async function callClaude(systemPrompt: string, userMessage: string, maxTokens: 
 // ── Route Handler ────────────────────────────────────────────────────────────
 
 export async function POST(req: NextRequest) {
+  let form: FormPayload;
   try {
-    const form: FormPayload = await req.json();
-
-    if (!form.rawStory || !form.customerCompany || !form.customerIndustry || !form.contactNameRole || !form.coreProblem || !form.keyResults) {
-      return NextResponse.json({ error: 'Missing required fields' }, { status: 400 });
-    }
-
-    const baseContext = buildBaseContext(form);
-
-    // Step 1: Quote extraction (sequential — powers everything else)
-    const quotes = await callClaude(QUOTE_EXTRACTION_PROMPT, baseContext, 1200);
-
-    const contextWithQuotes = `${baseContext}\n\n--- EXTRACTED KEY QUOTES ---\n${quotes}`;
-    const outboundContext = buildOutboundContext(form, contextWithQuotes);
-
-    // Step 2: All remaining outputs in parallel
-    const [caseStudy, linkedIn, twitter, videoScript, outboundEmail] = await Promise.all([
-      callClaude(CASE_STUDY_PROMPT, contextWithQuotes, 3000),
-      callClaude(LINKEDIN_PROMPT, contextWithQuotes, 2500),
-      callClaude(TWITTER_PROMPT, contextWithQuotes, 2000),
-      callClaude(VIDEO_SCRIPT_PROMPT, contextWithQuotes, 2500),
-      callClaude(OUTBOUND_EMAIL_PROMPT, outboundContext, 2000),
-    ]);
-
-    return NextResponse.json({ quotes, caseStudy, linkedIn, twitter, videoScript, outboundEmail });
-  } catch (err: unknown) {
-    console.error('StoryEngine generation error:', err);
-    const message = err instanceof Error ? err.message : 'Internal server error';
-    return NextResponse.json({ error: message }, { status: 500 });
+    form = await req.json();
+  } catch {
+    return NextResponse.json({ error: 'Invalid request body' }, { status: 400 });
   }
+
+  if (!form.rawStory || !form.customerCompany || !form.customerIndustry || !form.contactNameRole || !form.coreProblem || !form.keyResults) {
+    return NextResponse.json({ error: 'Missing required fields' }, { status: 400 });
+  }
+
+  const baseContext = buildBaseContext(form);
+  const encoder = new TextEncoder();
+
+  const stream = new ReadableStream({
+    async start(controller) {
+      const send = (type: string, content: string) => {
+        controller.enqueue(encoder.encode(JSON.stringify({ type, content }) + '\n'));
+      };
+
+      try {
+        // Step 1: Quote extraction (sequential — powers everything else)
+        const quotes = await callClaude(QUOTE_EXTRACTION_PROMPT, baseContext, 1200);
+        send('quotes', quotes);
+
+        const contextWithQuotes = `${baseContext}\n\n--- EXTRACTED KEY QUOTES ---\n${quotes}`;
+        const outboundContext = buildOutboundContext(form, contextWithQuotes);
+
+        // Step 2: Parallel calls — stream each chunk as it completes
+        await Promise.all([
+          callClaude(CASE_STUDY_PROMPT, contextWithQuotes, 3000).then(c => send('caseStudy', c)),
+          callClaude(LINKEDIN_PROMPT, contextWithQuotes, 2500).then(c => send('linkedIn', c)),
+          callClaude(TWITTER_PROMPT, contextWithQuotes, 2000).then(c => send('twitter', c)),
+          callClaude(VIDEO_SCRIPT_PROMPT, contextWithQuotes, 2500).then(c => send('videoScript', c)),
+          callClaude(OUTBOUND_EMAIL_PROMPT, outboundContext, 2000).then(c => send('outboundEmail', c)),
+        ]);
+      } catch (err: unknown) {
+        console.error('StoryEngine generation error:', err);
+        const message = err instanceof Error ? err.message : 'Internal server error';
+        send('error', message);
+      } finally {
+        controller.close();
+      }
+    },
+  });
+
+  return new Response(stream, {
+    headers: { 'Content-Type': 'text/plain; charset=utf-8' },
+  });
 }
